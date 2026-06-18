@@ -229,7 +229,10 @@ fn extract_variable_decl(node: Node, source: &[u8], file: &str, result: &mut Ext
             };
             if matches!(value_node.kind(), "arrow_function" | "function_expression") {
                 let name = text(name_node, source);
-                if !name.is_empty() && name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                // Capture every named const arrow/function expression — hooks
+                // (`useFoo`) and utilities (`fmt`) are lowercase and form the
+                // bulk of a modern React/Next codebase.
+                if !name.is_empty() {
                     result.nodes.push(NodeData {
                         id:        node_id(file, &name),
                         label:     name,

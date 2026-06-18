@@ -136,22 +136,13 @@ pub fn resolve_import(
     from_file: &str,
     all_files: &[crate::collector::CollectedFile],
 ) -> Option<String> {
-    // Only resolve relative imports (start with . or ../ or are internal Rust paths)
-    let is_relative_ts = import.starts_with('.') || import.starts_with('/');
-    let is_rust_internal = import.starts_with("crate::") || import.starts_with("super::");
-
-    if !is_relative_ts && !is_rust_internal {
-        return None;
-    }
-
-    if is_rust_internal {
-        // Convert crate::foo::bar → src/foo/bar.rs (heuristic)
+    // Internal Rust paths: crate::foo::bar → src/foo/bar.rs (heuristic)
+    if import.starts_with("crate::") || import.starts_with("super::") {
         let path = import
             .trim_start_matches("crate::")
             .trim_start_matches("super::")
             .replace("::", "/");
 
-        // Try to find a matching file in the all_files list
         return all_files.iter()
             .find(|f| {
                 let without_ext = f.relative.trim_end_matches(".rs");
@@ -160,39 +151,55 @@ pub fn resolve_import(
             .map(|f| f.relative.clone());
     }
 
-    // TypeScript/JS relative import resolution
-    let from_dir = std::path::Path::new(from_file)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
+    // TypeScript / JavaScript: relative, root-relative, or `@/` alias.
+    let files: Vec<String> = all_files.iter().map(|f| f.relative.clone()).collect();
+    resolve_ts_import(import, from_file, &files)
+}
 
-    let candidate_base = if import.starts_with('/') {
-        import.trim_start_matches('/').to_string()
+/// Resolve a TypeScript/JavaScript import specifier to a project-relative file
+/// path against a flat list of scanned file paths.
+///
+/// Handles relative (`./`, `../`), root-relative (`/`), and the conventional
+/// `@/` → `src/` path alias (Next.js / Create-React-App / tsconfig default
+/// `paths`). Returns `None` for bare package specifiers (e.g. `react`) and for
+/// paths that don't match any scanned file.
+pub fn resolve_ts_import(import: &str, from_file: &str, files: &[String]) -> Option<String> {
+    let candidate_base = if let Some(rest) = import.strip_prefix("@/") {
+        // `@/*` → `src/*`
+        normalize_path(&format!("src/{rest}"))
+    } else if import.starts_with('.') {
+        let from_dir = std::path::Path::new(from_file)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        normalize_path(&format!("{}/{}", from_dir, import))
+    } else if let Some(rest) = import.strip_prefix('/') {
+        normalize_path(rest)
     } else {
-        let joined = format!("{}/{}", from_dir, import.trim_start_matches("./"));
-        // Normalize: remove ./ and ../
-        normalize_path(&joined)
+        // Bare package specifier — external dependency, not a project file.
+        return None;
     };
 
-    // Try with common extensions
-    let extensions = ["ts", "tsx", "js", "jsx", "py", "go", "rs"];
+    let extensions = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go"];
+
+    // Direct file: `<base>.<ext>`
     for ext in &extensions {
-        let candidate = format!("{}.{}", candidate_base, ext);
-        if all_files.iter().any(|f| f.relative == candidate) {
+        let candidate = format!("{candidate_base}.{ext}");
+        if files.iter().any(|f| f == &candidate) {
             return Some(candidate);
         }
     }
 
-    // Try index files
+    // Directory index: `<base>/index.<ext>`
     for ext in &extensions {
-        let candidate = format!("{}/index.{}", candidate_base, ext);
-        if all_files.iter().any(|f| f.relative == candidate) {
+        let candidate = format!("{candidate_base}/index.{ext}");
+        if files.iter().any(|f| f == &candidate) {
             return Some(candidate);
         }
     }
 
-    // Direct match
-    if all_files.iter().any(|f| f.relative == candidate_base) {
+    // Exact path (import already carried an extension).
+    if files.iter().any(|f| f == &candidate_base) {
         return Some(candidate_base);
     }
 
